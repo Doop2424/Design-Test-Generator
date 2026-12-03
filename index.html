@@ -126,7 +126,7 @@
     <button id="saveProjTop" title="매핑·문구·증빙·설계평가·운영평가 설정(차수·기준표·휴일·열 정의·통제별 지정)까지 전부 JSON으로 저장">작업 저장</button>
     <button class="ghost" id="loadProjTop">불러오기</button>
     <span class="samp" id="saveStat" style="max-width:none"></span>
-    <div class="stage">v4.12</div>
+    <div class="stage">v4.13</div>
   </div>
 </header>
 
@@ -187,6 +187,7 @@
   <h2>4. 문구 · 선택항목 설정<span class="note">고치면 &lt;문구 다시 생성&gt;을 눌러 반영</span></h2>
   <div class="body">
     <div class="tokens" id="tokenhelp"></div>
+    <div id="tokbind" style="margin:6px 0 12px"></div>
     <div id="tmplfields"></div>
     <div class="row" style="margin-bottom:14px">
       <button class="ghost" id="regen">문구 다시 생성</button>
@@ -672,7 +673,7 @@ function josa(w,type){
 function fill(t,v){
   return String(t||'').replace(/\{([^}|]+)(?:\|([^}]+))?\}/g,(m,k,p)=>{
     const val=v[k.trim()]!==undefined?String(v[k.trim()]):'';
-    return p?val+josa(val,p.trim()):val;
+    return p&&val?val+josa(val,p.trim()):val;
   });
 }
 const shortType=v=>/적발|detect/i.test(v)?'적발통제':(/예방|prevent/i.test(v)?'예방통제':clean(v));
@@ -900,7 +901,7 @@ function extractCompleteness(text){
 /* ══════════ 매핑 규칙 저장 ══════════ */
 document.getElementById('saveMap').onclick=()=>{
   const o={version:4,sheet:document.getElementById('sheet').value,headerRow:HDR+1,dataStart:DSTART+1,dataEnd:DEND+1,
-    templates:TMPL,optProg:OPT_PROG,optConc:OPT_CONC,use:USE,extra:EXTRA,labelMode:LABEL_MODE,fields:{}};
+    templates:TMPL,tokFb:TOKFB,optProg:OPT_PROG,optConc:OPT_CONC,use:USE,extra:EXTRA,labelMode:LABEL_MODE,fields:{}};
   FIELDS.forEach(f=>{const c=MAP[f.key];o.fields[f.key]=c==null?null:{col:c,colName:colName(c),header:headText(c).leaf,label:labelOf(f)}});
   dl('rcm_mapping.json',new Blob([JSON.stringify(o,null,2)],{type:'application/json'}));
 };
@@ -915,6 +916,7 @@ function applyMapping(m){
   if(m.sheet&&WB&&WB.SheetNames.includes(m.sheet)&&m.sheet!==SHEET_NAME){document.getElementById('sheet').value=m.sheet;loadSheet()}   // 저장 당시 시트로 전환
   if(m.headerRow)HDR=m.headerRow-1;if(m.dataStart)DSTART=m.dataStart-1;if(m.dataEnd)DEND=m.dataEnd-1;
   if(m.templates)TMPL=Object.assign({},DEF_TMPL,m.templates);
+  if(m.tokFb)TOKFB=JSON.parse(JSON.stringify(m.tokFb));
   if(m.optProg&&m.optProg.length)OPT_PROG=m.optProg;
   if(m.optConc&&m.optConc.length)OPT_CONC=m.optConc;
   if(m.use)USE=Object.assign({},m.use);
@@ -946,9 +948,53 @@ function tokenVals(o){
    '통제책임자':o.controlOwner,'모집단':o.population,'모집단완전성':o.popComplete,'관련문서':o.relatedDoc,
    '자동수동':amLabel(o)};
 }
-function genTexts(o){
+/* ── 문구 항목 연결: 문구의 {항목}은 반드시 RCM 열과 연결. 열이 없으면 다른 열·고정 문구 중 선택, 빈 칸일 때 대체 문구 ── */
+let TOKFB={};                                     // 항목 → {src:'map'|'col'|'text', col, text}
+const TOK_SUGGEST={'통제책임자':'통제 담당자','통제부서':'통제 수행부서','모집단':'해당 거래','모집단완전성':'시스템 조회 화면','관련문서':'관련 증빙',
+  '테스트절차':'관련 증빙 검사','통제위험내용':'관련 위험','통제주기':'수시','통제유형':'예방통제','통제위험':'-','핵심통제':'-'};
+const tokKey=tok=>{const sp=TOKEN_KEY[tok];return Array.isArray(sp)?sp[0]:sp};
+function tokState(tok){
+  const k=tokKey(tok),fb=TOKFB[tok]||{};
+  if(fb.src==='text')return {type:'text',text:fb.text||''};
+  if(fb.src==='col'&&fb.col!=null&&fb.col<NCOL){MAP['_tk_'+tok]=fb.col;return {type:'col',key:'_tk_'+tok,col:fb.col,text:fb.text||''}}
+  if(k&&MAP[k]!=null)return {type:'map',key:k,col:MAP[k],text:fb.text||''};
+  return {type:'none'}}
+const tmplTokens=()=>{const set=new Set();Object.values(TMPL).forEach(t=>String(t||'').replace(/\{([^}|]+)(?:\|[^}]+)?\}/g,(m,k)=>{set.add(k.trim());return m}));return [...set].filter(t=>TOKEN_KEY[t])};
+const tokMissing=()=>tmplTokens().filter(t=>tokState(t).type==='none');
+function tokenValsR(o){                           // 연결 설정을 반영한 값
   const v=tokenVals(o);
-  if(!o.edited.detail)o.detail=fill(TMPL.detail,v);
+  Object.keys(TOKEN_KEY).forEach(tok=>{const st=tokState(tok);
+    if(st.type==='text'){v[tok]=st.text;return}
+    if(st.type==='col'){const r=o.srcRow;let x=r!=null?clean((FILLED[r]||GRID[r]||[])[st.col]):'';
+      const tr=Array.isArray(TOKEN_KEY[tok])?TOKEN_KEY[tok][1]:null;if(tr==='type')x=shortType(x);else if(tr==='freq')x=shortFreq(x);v[tok]=x}
+    if((st.type==='map'||st.type==='col')&&clean(v[tok])===''&&st.text)v[tok]=st.text});
+  return v}
+function renderTokBind(){
+  const box=document.getElementById('tokbind');if(!box)return;
+  const toks=tmplTokens();if(!toks.length){box.innerHTML='';return}
+  const colOpts=sel=>{let h='';for(let c=0;c<NCOL;c++){const t=headText(c),lab=(t.leaf||'').replace(/\n/g,' ').slice(0,24);if(!lab)continue;
+    h+='<option value="'+c+'"'+(sel===c?' selected':'')+'>'+colName(c)+' · '+esc(lab)+'</option>'}return h};
+  let h='<table class="grid" style="width:auto;font-size:12px"><tr><th title="설계평가 문구에 쓰인 {항목}">문구 항목</th><th title="이 항목 값을 가져올 곳">연결</th><th title="다른 열을 고르거나 고정 문구를 넣습니다">열 / 고정 문구</th><th title="연결한 열이 빈 칸인 행에 대신 넣을 문구">빈 칸일 때</th><th>상태</th></tr>';
+  toks.forEach(tok=>{const st=tokState(tok),fb=TOKFB[tok]||{},src=fb.src||'map',k=tokKey(tok);
+    const mapLab=k&&MAP[k]!=null?colName(MAP[k])+' · '+esc((headText(MAP[k]).leaf||'').replace(/\n/g,' ').slice(0,20)):'매핑 없음';
+    const bad=st.type==='none';
+    h+='<tr data-tok="'+esc(tok)+'"><td><b>{'+esc(tok)+'}</b></td>'+
+      '<td><select class="tb-src" title="RCM 매핑 열 / 다른 열 / 고정 문구"><option value="map"'+(src==='map'?' selected':'')+'>매핑된 열 ('+mapLab+')</option><option value="col"'+(src==='col'?' selected':'')+'>다른 RCM 열</option><option value="text"'+(src==='text'?' selected':'')+'>고정 문구</option></select></td>'+
+      '<td>'+(src==='col'?'<select class="tb-col"><option value="">— 열 선택 —</option>'+colOpts(fb.col)+'</select>':src==='text'?'<input class="tb-text" style="width:160px" value="'+esc(fb.text||'')+'" placeholder="'+esc(TOK_SUGGEST[tok]||'')+'" title="모든 통제에 같은 문구가 들어갑니다(비우면 이 항목을 문구에서 뺌)">':'<span class="samp">'+mapLab+'</span>')+'</td>'+
+      '<td>'+(src==='text'?'':'<input class="tb-blank" style="width:130px" value="'+esc(fb.text||'')+'" placeholder="'+(TOK_SUGGEST[tok]?'예: '+esc(TOK_SUGGEST[tok]):'(비워 두면 빈칸)')+'" title="열 값이 빈 칸인 통제에만 들어갑니다">')+'</td>'+
+      '<td style="color:'+(bad?'var(--bad,#c0392b)':'var(--ok,#2e7d32)')+';font-weight:700">'+(bad?'연결 필요':'연결됨')+'</td></tr>'});
+  h+='</table>';
+  const miss=tokMissing();
+  box.innerHTML='<div class="samp" style="max-width:none;margin-bottom:4px">설계평가 문구의 <b>{항목}</b>은 RCM 열과 연결되어야 합니다. RCM에 해당 열이 없으면 <b>다른 RCM 열</b>을 고르거나 <b>고정 문구</b>를 정하세요. 바꾼 뒤 <b>문구 다시 생성</b>을 누르면 반영됩니다.</div>'+
+    (miss.length?'<div class="msg err" style="margin-bottom:6px">연결되지 않은 항목: <b>'+miss.map(t=>'{'+esc(t)+'}').join(' ')+'</b> — 이대로면 문구에 빈칸이 생깁니다(예: "으로부터 입수한…").</div>':'')+h;
+  box.querySelectorAll('tr[data-tok]').forEach(tr=>{const tok=tr.dataset.tok;const fb=()=>TOKFB[tok]||(TOKFB[tok]={src:'map'});
+    const s1=tr.querySelector('.tb-src');s1.onchange=()=>{const f=fb();f.src=s1.value;if(f.src==='text'&&!f.text)f.text=TOK_SUGGEST[tok]||'';renderTokBind()};
+    const s2=tr.querySelector('.tb-col');if(s2)s2.onchange=()=>{fb().col=s2.value===''?null:+s2.value;renderTokBind()};
+    tr.querySelectorAll('.tb-text,.tb-blank').forEach(i=>i.onchange=()=>{fb().text=i.value;renderTokBind()})});
+}
+function genTexts(o){
+  const v=tokenValsR(o);
+  if(!o.edited.detail)o.detail=fill(TMPL.detail,v);   // v: 연결 설정 반영값
   [1,2,3,4,5].forEach(i=>{if(!o.edited['a'+i])o.attrs[i-1]=fill(TMPL['a'+i],v)});
   genReq(o);
 }
@@ -1029,7 +1075,8 @@ function renderTmpl(){
       (hint?'<div class="samp" style="max-width:none;color:var(--warn);margin-top:3px">'+esc(hint)+'</div>':'');
     box.appendChild(d);
   });
-  box.querySelectorAll('textarea').forEach(t=>t.onchange=e=>{TMPL[e.target.dataset.t]=e.target.value});
+  box.querySelectorAll('textarea').forEach(t=>t.onchange=e=>{TMPL[e.target.dataset.t]=e.target.value;renderTokBind()});
+  renderTokBind();
   const op=document.getElementById('optProg'),oc=document.getElementById('optConc');
   op.value=OPT_PROG.join('\n');oc.value=OPT_CONC.join('\n');
   op.onchange=()=>{OPT_PROG=op.value.split('\n').map(s=>s.trim()).filter(Boolean);renderEval()};
@@ -1891,7 +1938,7 @@ document.getElementById('loadProjTop').onclick=()=>document.getElementById('load
 document.getElementById('saveProj').onclick=()=>{
   const st=document.getElementById('saveStat');const d=new Date();st.textContent='저장 '+p2(d.getHours())+':'+p2(d.getMinutes());
   if(!PROCS.length){alert('먼저 설계평가를 생성하세요.');return}
-  const o={version:6,savedAt:new Date().toISOString(),templates:TMPL,reqRules:REQ,optProg:OPT_PROG,optConc:OPT_CONC,
+  const o={version:6,savedAt:new Date().toISOString(),templates:TMPL,tokFb:TOKFB,reqRules:REQ,optProg:OPT_PROG,optConc:OPT_CONC,
     labels:LABEL,mapping:{},headerRow:HDR+1,dataStart:DSTART+1,dataEnd:DEND+1,
     rcm:{grid:GRID,merges:MERGES,ncol:NCOL,colw:COLW,rowh:ROWH},use:USE,extra:EXTRA,labelMode:LABEL_MODE,fileMeta:FILEMETA,rcmMode:RCM_MODE,
     rawFile:(RAW_BUF&&document.getElementById('saveRaw').checked)?{name:RAW_NAME,sheet:SHEET_NAME,xlsx:RAW_XLSX,b64:bufToB64(RAW_BUF)}:null,
@@ -1906,7 +1953,7 @@ document.getElementById('loadProj').onchange=e=>{
   const f=e.target.files[0];if(!f)return;const r=new FileReader();
   r.onload=ev=>{try{
     const m=JSON.parse(ev.target.result);
-    TMPL=Object.assign({},DEF_TMPL,m.templates||{});
+    TMPL=Object.assign({},DEF_TMPL,m.templates||{});TOKFB=m.tokFb?JSON.parse(JSON.stringify(m.tokFb)):{};
     REQ=Object.assign({},DEF_REQ,m.reqRules||{});
     if(m.use)USE=Object.assign({},m.use);
     if(m.extra)EXTRA=m.extra.map(x=>Object.assign({},x));
@@ -2018,6 +2065,9 @@ function linkRaw(){                                            // 작성 내용�
     r.readAsArrayBuffer(f)};
   inp.click()}
 async function safeExport(p,m){
+  {const miss=tokMissing();if(miss.length&&!safeExport._tk){
+    if(!confirm('설계평가 문구의 '+miss.map(t=>'{'+t+'}').join(' ')+' 항목이 RCM 열과 연결되어 있지 않습니다.\n이대로 내보내면 문구에 빈칸이 생깁니다(예: "으로부터 입수한…").\n\n[취소] 중단 → 4. 문구 설정의 「문구 항목 연결」에서 다른 열이나 고정 문구를 정하세요\n[확인] 그대로 내보내기'))return false;
+    safeExport._tk=true;setTimeout(()=>{safeExport._tk=false},60000)}}
   if(!(RAW_BUF&&RAW_XLSX)&&!safeExport._ok){
     if(!confirm('원본 RCM 파일이 연결되어 있지 않습니다(작업 파일에서 복원됨).\n\n[확인] RCM 시트를 새로 그려서 내보냅니다 (원본 열너비·행높이는 따르지만 원본 서식·다른 시트는 없음)\n[취소] 내보내기를 멈춥니다 → 「원본 RCM 파일 연결」 버튼으로 원본을 연결한 뒤 다시 내보내세요.'))return false;
     safeExport._ok=true;setTimeout(()=>{safeExport._ok=false},60000)}
@@ -2049,7 +2099,7 @@ function xlStr(t){
   return parts.length?parts.join('&'):'""';
 }
 function xlJosa(e,p){
-  const c='UNICODE(RIGHT(TRIM('+e+'),1))',j='MOD('+c+'-44032,28)',han='AND('+c+'>=44032,'+c+'<=55203)';
+  const c='_xlfn.UNICODE(RIGHT(TRIM('+e+'),1))'   /* Excel 2013 함수 → 파일에는 _xlfn. 접두어가 있어야 인식(없으면 #NAME? → 조사가 늘 '은/으로') */,j='MOD('+c+'-44032,28)',han='AND('+c+'>=44032,'+c+'<=55203)';
   let f='""',d='';
   if(p==='은'){d='은';f='IF('+han+',IF('+j+'>0,"은","는"),"은")'}
   else if(p==='로'){d='으로';f='IF('+han+',IF(OR('+j+'=0,'+j+'=8),"로","으로"),"으로")'}
@@ -2058,19 +2108,19 @@ function xlJosa(e,p){
   return 'IFERROR('+f+',"'+d+'")';
 }
 function fxText(o,tmpl,refOf){                 // 템플릿 문구를 RCM 참조 수식으로. 참조가 하나도 없으면 null
-  const v=tokenVals(o),parts=[];let ok=false,last=0,m;
+  const v=tokenValsR(o),parts=[];let ok=false,last=0,m;
   const re=/\{([^}|]+)(?:\|([^}]+))?\}/g;
   while((m=re.exec(tmpl))){
     if(m.index>last)parts.push(xlStr(tmpl.slice(last,m.index)));
     const tok=m[1].trim(),p=m[2]&&m[2].trim(),spec=TOKEN_KEY[tok];
-    const k=Array.isArray(spec)?spec[0]:spec,tr=Array.isArray(spec)?spec[1]:null;
-    const r=k?refOf(k):null;
+    const tr=Array.isArray(spec)?spec[1]:null;const st=spec?tokState(tok):{type:'none'};
+    const r=(st.type==='map'||st.type==='col')?refOf(st.key):null;
     if(r){
-      let e=r;
-      if(tr==='type')e='IF(ISNUMBER(SEARCH("적발",'+r+')),"적발통제",IF(ISNUMBER(SEARCH("예방",'+r+')),"예방통제",'+r+'))';
-      else if(tr==='freq')e='TRIM(IFERROR(LEFT('+r+',FIND("(",'+r+')-1),'+r+'))';
+      let e=st.text?'IF(TRIM('+r+')="",'+xlStr(st.text)+','+r+')':r;     // 빈 칸이면 대체 문구
+      if(tr==='type')e='IF(ISNUMBER(SEARCH("적발",'+e+')),"적발통제",IF(ISNUMBER(SEARCH("예방",'+e+')),"예방통제",'+e+'))';
+      else if(tr==='freq')e='TRIM(IFERROR(LEFT('+e+',FIND("(",'+e+')-1),'+e+'))';
       parts.push(p?'('+e+'&'+xlJosa(e,p)+')':e);ok=true;
-    }else{const val=v[tok]!==undefined?String(v[tok]):'';parts.push(xlStr(p?val+josa(val,p):val))}
+    }else{const val=v[tok]!==undefined?String(v[tok]):'';parts.push(xlStr(p&&val?val+josa(val,p):val))}   // 값이 없으면 조사도 생략
     last=re.lastIndex;
   }
   if(last<tmpl.length)parts.push(xlStr(tmpl.slice(last)));
